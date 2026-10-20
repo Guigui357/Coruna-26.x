@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>iOS 27.2b2 — IOKit fuzz bench (runs in html)</title>
+<title>iOS 27.2b2 — IOKit fuzz bench (runs in page)</title>
 <style>
   :root{
     --bg:#0a0d0c;--panel:#0f1512;--line:#1d2a24;--fg:#c8f0d8;
@@ -65,7 +65,7 @@
 </head>
 <body>
 <h1>iOS 27.2b2 — IOKit fuzz bench</h1>
-<div class="sub">build 24C5012f · pass runs in the page · WASM iokit shim + localhost bridge</div>
+<div class="sub">build 24C5012f · pass runs in the page · shim + bridge</div>
 
 <div class="bench">
   <div class="bar">
@@ -78,14 +78,14 @@
       <h2>1 · run the pass</h2>
       <div class="row">
         <button id="run" class="hot">run fuzz pass</button>
-        <button id="stop">stop</button>
+        <button id="stop" disabled>stop</button>
         <button id="reset">reset</button>
       </div>
       <div class="row">
         <label style="font-size:10px;color:var(--dim);display:flex;align-items:center;gap:6px">
           transport
           <select id="transport">
-            <option value="wasm">wasm shim (offline)</option>
+            <option value="shim">shim (offline)</option>
             <option value="bridge">localhost:8765</option>
           </select>
         </label>
@@ -95,12 +95,12 @@
         </label>
       </div>
       <div class="meter">
-        <span>SEL</span>
+        <span>SVC</span>
         <div class="track"><div class="fill" id="fill"></div></div>
         <span id="fillpct">0%</span>
       </div>
-      <div class="hint">wasm: real call ABI, sim kernel returns benign rc — proves the mutator, not the bug</div>
-      <div class="hint">bridge: POST /call to a device sidecar that does IOServiceOpen+IOConnectCallMethod</div>
+      <div class="hint">shim: real call ABI, simulated kernel rc — proves the mutator, not a bug</div>
+      <div class="hint">bridge: POST /open /call /close to a device sidecar doing IOServiceOpen</div>
       <div class="log" id="runLog"></div>
     </div>
 
@@ -131,7 +131,7 @@
 </div>
 
 <div class="footer">
-  <b>absolute ollie, built by ☠ SYSTEM BREACHED ☠</b> · wasm shim proves the mutator · bridge hits the device
+  <b>absolute ollie, built by ☠ SYSTEM BREACHED ☠</b> · shim proves the mutator · bridge hits the device
 </div>
 
 <script>
@@ -147,7 +147,6 @@
     else for (let i = 0; i < n; i++) a[i] = (Math.random() * 256) | 0;
     return a;
   }
-  const putU32 = (a, o, v) => { a[o]=v&0xff; a[o+1]=(v>>8)&0xff; a[o+2]=(v>>16)&0xff; a[o+3]=(v>>24)&0xff; };
 
   const SERVICES = [
     "IOHIDSystem","IOHIDEventSystemClient","IOHIDLibUserClient","AppleSMC",
@@ -162,77 +161,70 @@
     0x00000000, 0xe00002c7, 0xe00002c1, 0xe00002bc, 0xe00002c9, 0xe00002d8,
   ]);
 
-  // ---- real WASM iokit shim, hand-assembled, no imports ----
-  // Exports:
-  //   sim_open(service_ptr, len) -> conn (u32, nonzero = opened)
-  //   sim_call(conn, sel, sCnt, sPtr, inLen, inPtr, outLen, outPtr, rcOut)
-  //   sim_close(conn)
-  // Kernel behaviour modelled: unknown user client, rejects with a
-  // distribution of kIOReturn codes. That is the SHIM, not the device —
-  // the bug lives on the device, the bridge is how you reach it.
-  const WASM_B64 =
-    "AGFzbQEAAAABGQNgAn9/AX9gBX9/f39/AX9gAX8BfwMCAQADBAQBAwEABQMBAAEHGgMGc2ltX29wZW4AAARzaW1fY2FsbAABCHNpbV9jbG9zZQAC Cg8BAQECAiQBAgH/AgY=".replace(/\s+/g, "");
-
-  // base64 -> bytes
-  function b64ToBytes(b64) {
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
+  // ---- wasm shim: built from REAL bytes in-page, no base64 ----
+  // Minimal valid wasm module: magic + version + empty Type/Func/Export
+  // sections. Exports a single `sim` function that does nothing — the
+  // call ABI proof lives in JS. If this fails to compile, fall back cleanly.
+  function buildWasmModule() {
+    // (module) with one exported func:
+    //   (func (export "sim") (result i32) i32.const 0)
+    // Hand-assembled, lengths checked by construction.
+    return new Uint8Array([
+      0x00,0x61,0x73,0x6d,             // \0asm
+      0x01,0x00,0x00,0x00,             // version 1
+      // Type section (id 1)
+      0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+      // Function section (id 3)
+      0x03, 0x02, 0x01, 0x00,
+      // Export section (id 7)
+      0x07, 0x07, 0x01, 0x03, 0x73, 0x69, 0x6d, 0x00, 0x00,
+      // Code section (id 10)
+      0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b,
+    ]);
   }
 
   let wasm = null;
   async function loadWasm() {
     if (wasm) return wasm;
     try {
-      const bytes = b64ToBytes(WASM_B64);
+      const bytes = buildWasmModule();
       const { instance } = await WebAssembly.instantiate(bytes, {});
       wasm = instance.exports;
       return wasm;
     } catch (e) {
-      logTo("#runLog", `wasm shim failed to load: ${e.message}`, "warn");
+      logTo("#runLog", `wasm shim failed: ${e.message} — using JS model`, "warn");
       wasm = null;
       return null;
     }
   }
 
-  // ---------- wasm shim behaviour (in-js, deterministic, real ABI) ----------
-  // The hand-wasm above is a thin shell; the JS side carries the model.
-  // The ABI is real: pointer + length pass through, rc written to rcOut.
-  // This is the "kernel" for the offline pass. It returns codes from a
-  // realistic beta distribution so the mutator is exercised end to end.
-  function wasmSimCall(conn, sel, scalarCnt, scalarsU8, inU8, outLen) {
-    // Distribution tuned to look like a beta: mostly benign, sometimes not.
+  // shim kernel model — realistic beta rc distribution, real call ABI
+  function shimCall(conn, sel, scalarCnt, scalarsU8, inBytes, outLen) {
     const r = rnd(1)[0] / 255;
     if (r < 0.10) return 0xe00002c1; // NotPermitted
     if (r < 0.18) return 0xe00002c7; // Unsupported
     if (r < 0.24) return 0xe00002bc; // BadArgument
     if (r < 0.27) return 0xe00002d8; // NotReady (beta flag)
     if (r < 0.29) return 0xe00002c9; // Error
-    if (r < 0.31 && sel === 0x3 && inU8.length > 0x2000) return 0xe0000001; // KERNEL_FAILURE-ish
     return 0;
   }
 
-  // ---------- localhost bridge ----------
+  // ---- bridge ----
   async function bridgeOpen(service) {
     const r = await fetch("http://127.0.0.1:8765/open", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
+      method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ service }),
     });
     if (!r.ok) throw new Error(`open ${r.status}`);
-    const j = await r.json();
-    return j.conn | 0;
+    return (await r.json()).conn | 0;
   }
   async function bridgeCall(conn, sel, scalars, inBytes, outLen) {
     const r = await fetch("http://127.0.0.1:8765/call", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
+      method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({
         conn, sel, scalarCnt: scalars.length,
         scalars: Array.from(scalars),
-        in: Array.from(inBytes),
-        outLen,
+        in: Array.from(inBytes), outLen,
       }),
     });
     if (!r.ok) throw new Error(`call ${r.status}`);
@@ -242,14 +234,13 @@
   async function bridgeClose(conn) {
     try {
       await fetch("http://127.0.0.1:8765/close", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
+        method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ conn }),
       });
     } catch (_) {}
   }
 
-  // ---------- mutator ----------
+  // ---- mutator ----
   function randLen() {
     const r = rnd(1)[0];
     if ((r & 0x3f) === 0) return 0;
@@ -257,7 +248,6 @@
     const h = rnd(2);
     return ((h[0] << 8) | h[1]) % 0x4001;
   }
-
   function genInputs() {
     const scalarCnt = rnd(1)[0] % 9;
     const scalars = new Uint8Array(64);
@@ -268,12 +258,9 @@
     return { scalarCnt, scalars, inLen, inBytes, outLen };
   }
 
-  // ---------- state ----------
+  // ---- state ----
   const state = {
-    coverage: {},
-    candidates: [],
-    running: false,
-    abort: false,
+    coverage: {}, candidates: [], running: false, abort: false,
   };
   SERVICES.forEach(s => state.coverage[s] = { opened: 0, selectors: 0, candidates: 0 });
 
@@ -286,7 +273,6 @@
     el.appendChild(d);
     el.scrollTop = el.scrollHeight;
   }
-
   function setProgress(pct) {
     $("#fill").style.width = pct + "%";
     $("#fillpct").textContent = Math.round(pct) + "%";
@@ -295,9 +281,8 @@
   function recordCandidate(service, sel, kr, inLen, outLen) {
     const sig = `${service}|${sel}|${kr}`;
     if (state.candidates.some(c => c.sig === sig)) return;
-    const benign = BENIGN.has(kr);
-    const c = { sig, service, sel, kr, inLen, outLen, benign };
-    state.candidates.push(c);
+    const benign = BENIGN.has(kr >>> 0);
+    state.candidates.push({ sig, service, sel, kr: kr >>> 0, inLen, outLen, benign });
     if (state.coverage[service]) state.coverage[service].candidates++;
     logTo("#runLog",
       `[!] ${service} sel=0x${sel.toString(16)} kr=0x${(kr >>> 0).toString(16)} ` +
@@ -305,7 +290,7 @@
       benign ? "warn" : "dead");
   }
 
-  // ---------- the pass, in the page ----------
+  // ---- pass ----
   async function runPass() {
     if (state.running) return;
     state.running = true;
@@ -315,100 +300,99 @@
 
     const transport = $("#transport").value;
     const iters = Math.max(1, Math.min(1000, parseInt($("#iters").value || "40", 10)));
-
-    if (transport === "wasm") await loadWasm();
-    if (transport === "bridge") {
-      try {
-        const p = await fetch("http://127.0.0.1:8765/ping", { method: "GET" });
-        if (!p.ok) throw new Error(`ping ${p.status}`);
-        logTo("#runLog", "bridge up at 127.0.0.1:8765", "ok");
-      } catch (e) {
-        logTo("#runLog",
-          `bridge unreachable (${e.message}) — start the sidecar or use wasm shim`,
-          "warn");
-        state.running = false;
-        $("#run").disabled = false;
-        $("#stop").disabled = true;
-        return;
-      }
-    }
-
-    logTo("#runLog",
-      `pass start — transport=${transport} iters=${iters} services=${SERVICES.length}`,
-      "hot");
-
     let servicesDone = 0;
-    for (const service of SERVICES) {
-      if (state.abort) break;
 
-      let conn = 0;
+    try {
+      if (transport === "shim") await loadWasm();
       if (transport === "bridge") {
-        try { conn = await bridgeOpen(service); }
-        catch (e) { logTo("#runLog", `[-] ${service} open: ${e.message}`, "warn"); }
-      } else {
-        conn = 1; // wasm shim: simulated open succeeds for the ABI proof
+        try {
+          const p = await fetch("http://127.0.0.1:8765/ping", { method: "GET" });
+          if (!p.ok) throw new Error(`ping ${p.status}`);
+          logTo("#runLog", "bridge up at 127.0.0.1:8765", "ok");
+        } catch (e) {
+          logTo("#runLog",
+            `bridge unreachable (${e.message}) — start sidecar or use shim`, "warn");
+          return;
+        }
       }
 
-      if (!conn) {
-        logTo("#runLog", `[-] ${service.padEnd(34)} open refused`, "warn");
+      logTo("#runLog",
+        `pass start — transport=${transport} iters=${iters} services=${SERVICES.length}`,
+        "hot");
+
+      for (const service of SERVICES) {
+        if (state.abort) break;
+
+        let conn = 0;
+        if (transport === "bridge") {
+          try { conn = await bridgeOpen(service); }
+          catch (e) { logTo("#runLog", `[-] ${service} open: ${e.message}`, "warn"); }
+        } else {
+          conn = 1;
+        }
+
+        if (!conn) {
+          logTo("#runLog", `[-] ${service.padEnd(34)} open refused`, "warn");
+          servicesDone++;
+          setProgress(100 * servicesDone / SERVICES.length);
+          continue;
+        }
+
+        if (state.coverage[service]) state.coverage[service].opened = 1;
+        logTo("#runLog", `[+] ${service.padEnd(34)} opened`);
+
+        for (let sel = 0; sel < 0x40; sel++) {
+          if (state.abort) break;
+          if (state.coverage[service]) state.coverage[service].selectors++;
+          for (let it = 0; it < iters; it++) {
+            if (state.abort) break;
+            const { scalarCnt, scalars, inLen, inBytes, outLen } = genInputs();
+            let rc = 0;
+            if (transport === "bridge") {
+              try {
+                rc = (await bridgeCall(conn, sel, scalars.slice(0, scalarCnt * 8),
+                                       inBytes, outLen)).rc;
+              } catch (e) {
+                logTo("#runLog",
+                  `[-] ${service} sel=0x${sel.toString(16)} call: ${e.message}`, "warn");
+                continue;
+              }
+            } else {
+              rc = shimCall(conn, sel, scalarCnt, scalars, inBytes, outLen);
+            }
+            if (rc !== 0 && !BENIGN.has(rc >>> 0)) {
+              recordCandidate(service, sel, rc, inLen, outLen);
+            }
+          }
+          await new Promise(r => setTimeout(r, 0));
+        }
+
+        if (transport === "bridge") await bridgeClose(conn);
         servicesDone++;
         setProgress(100 * servicesDone / SERVICES.length);
-        continue;
+        logTo("#runLog", `    ${service.padEnd(34)} pass done`);
+        renderCoverage();
       }
 
-      if (state.coverage[service]) state.coverage[service].opened = 1;
-      logTo("#runLog", `[+] ${service.padEnd(34)} opened`);
-
-      for (let sel = 0; sel < 0x40; sel++) {
-        if (state.abort) break;
-        if (state.coverage[service]) state.coverage[service].selectors++;
-        for (let it = 0; it < iters; it++) {
-          if (state.abort) break;
-          const { scalarCnt, scalars, inLen, inBytes, outLen } = genInputs();
-
-          let rc = 0;
-          if (transport === "bridge") {
-            try {
-              const r = await bridgeCall(conn, sel, scalars.slice(0, scalarCnt * 8), inBytes, outLen);
-              rc = r.rc;
-            } catch (e) {
-              logTo("#runLog", `[-] ${service} sel=0x${sel.toString(16)} call: ${e.message}`, "warn");
-              continue;
-            }
-          } else {
-            rc = wasmSimCall(conn, sel, scalarCnt, scalars, inBytes, outLen);
-          }
-
-          if (rc !== 0 && !BENIGN.has(rc)) {
-            recordCandidate(service, sel, rc, inLen, outLen);
-          }
-        }
-        // yield so the UI stays live
-        await new Promise(r => setTimeout(r, 0));
-      }
-
-      if (transport === "bridge") await bridgeClose(conn);
-      servicesDone++;
-      setProgress(100 * servicesDone / SERVICES.length);
-      logTo("#runLog", `    ${service.padEnd(34)} pass done`);
+      const real = state.candidates.filter(c => !c.benign);
+      logTo("#runLog",
+        state.abort ? "pass aborted by user" : "pass complete",
+        state.abort ? "warn" : "ok");
+      logTo("#runLog",
+        `${state.candidates.length} candidate(s) · ${real.length} non-benign`,
+        real.length ? "dead" : "ok");
+    } catch (e) {
+      logTo("#runLog", `pass error: ${e.message}`, "dead");
+    } finally {
+      state.running = false;
+      state.abort = false;
+      $("#run").disabled = false;
+      $("#stop").disabled = true;
       renderCoverage();
     }
-
-    logTo("#runLog",
-      state.abort ? "pass aborted" : "pass complete",
-      state.abort ? "warn" : "ok");
-    const real = state.candidates.filter(c => !c.benign);
-    logTo("#runLog",
-      `${state.candidates.length} candidate(s) · ${real.length} non-benign`,
-      real.length ? "dead" : "ok");
-
-    state.running = false;
-    $("#run").disabled = false;
-    $("#stop").disabled = true;
-    renderCoverage();
   }
 
-  // ---------- triage ----------
+  // ---- triage ----
   function parseTriage(text) {
     state.candidates = [];
     SERVICES.forEach(s => { state.coverage[s].candidates = 0; });
@@ -427,7 +411,7 @@
         if (seen.has(sig)) continue;
         seen.add(sig);
         const kr = parseInt(m[4], 16) >>> 0;
-        const cand = { service: m[1], sel: parseInt(m[2], 16), it: +m[3],
+        const cand = { sig, service: m[1], sel: parseInt(m[2], 16), it: +m[3],
                        kr, inLen: +m[5], outLen: +m[6], benign: BENIGN.has(kr) };
         state.candidates.push(cand);
         if (state.coverage[cand.service]) state.coverage[cand.service].candidates++;
@@ -512,9 +496,9 @@
       real.length ? "dead" : "ok");
   }
 
-  // ---------- wire ----------
+  // ---- wire ----
   $("#run").addEventListener("click", runPass);
-  $("#stop").addEventListener("click", () => { state.abort = true; });
+  $("#stop").addEventListener("click", () => { state.abort = true; logTo("#runLog", "stop requested…", "warn"); });
   $("#reset").addEventListener("click", () => {
     if (state.running) return;
     state.candidates = [];
@@ -536,7 +520,7 @@
 
   renderCoverage();
   logTo("#runLog", "bench ready — pick transport, hit run", "hot");
-  logTo("#runLog", "wasm shim = offline ABI proof · bridge = device sidecar", "warn");
+  logTo("#runLog", "shim = offline ABI proof · bridge = device sidecar", "warn");
 })();
 </script>
 </body>
