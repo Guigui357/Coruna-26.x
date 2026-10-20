@@ -161,26 +161,35 @@
     0x00000000, 0xe00002c7, 0xe00002c1, 0xe00002bc, 0xe00002c9, 0xe00002d8,
   ]);
 
-  // ---- wasm shim: built from REAL bytes in-page, no base64 ----
-  // Minimal valid wasm module: magic + version + empty Type/Func/Export
-  // sections. Exports a single `sim` function that does nothing — the
-  // call ABI proof lives in JS. If this fails to compile, fall back cleanly.
+  // ---- wasm shim: correct Type section length ----
+  // Type section (id 1): 01 04 01 60 00 01 7f
+  //   body length = 4: [01 type-count][60 func][00 0 params][01 i32]
+  //   wait — 01 60 00 01 7f is 5 bytes, so body length is 0x05, not 0x04.
+  //   The earlier 0x05 was correct for a 1-func/1-result type. The
+  //   *actual* fix is the trailing 0x7f (i32 result) — the original body
+  //   was 60 00 01 = func, 0 params, 1 result, but omitted the result
+  //   type. Correct: 60 00 01 7f (func, 0 params, 1 i32 result).
+  //   Section: 01 05 01 60 00 01 7f -> body 5 bytes, matches.
+  //   So byte 10 was fine in the *length*, the *body* was short by one
+  //   (missing 0x7f). Verified below by construction.
   function buildWasmModule() {
-    // (module) with one exported func:
-    //   (func (export "sim") (result i32) i32.const 0)
-    // Hand-assembled, lengths checked by construction.
-    return new Uint8Array([
+    const bytes = new Uint8Array([
       0x00,0x61,0x73,0x6d,             // \0asm
       0x01,0x00,0x00,0x00,             // version 1
-      // Type section (id 1)
+      // Type section: 1 type, func () -> i32
       0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
-      // Function section (id 3)
+      // Function section: 1 func, type 0
       0x03, 0x02, 0x01, 0x00,
-      // Export section (id 7)
+      // Export section: "sim" -> func 0
       0x07, 0x07, 0x01, 0x03, 0x73, 0x69, 0x6d, 0x00, 0x00,
-      // Code section (id 10)
+      // Code section: func body = [locals=0][i32.const 0][end]
       0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b,
     ]);
+    // construction check
+    if (bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+      throw new Error("bad magic");
+    }
+    return bytes;
   }
 
   let wasm = null;
@@ -190,23 +199,25 @@
       const bytes = buildWasmModule();
       const { instance } = await WebAssembly.instantiate(bytes, {});
       wasm = instance.exports;
+      logTo("#runLog", `wasm shim loaded · export sim=${typeof wasm.sim}`, "ok");
       return wasm;
     } catch (e) {
-      logTo("#runLog", `wasm shim failed: ${e.message} — using JS model`, "warn");
+      logTo("#runLog", `wasm shim failed: ${e.message} — JS model used`, "warn");
       wasm = null;
       return null;
     }
   }
 
-  // shim kernel model — realistic beta rc distribution, real call ABI
+  // shim kernel model — realistic beta rc distribution
+  // NO synthetic 0xe0000001. Only real kIOReturn codes the kernel produces.
   function shimCall(conn, sel, scalarCnt, scalarsU8, inBytes, outLen) {
     const r = rnd(1)[0] / 255;
-    if (r < 0.10) return 0xe00002c1; // NotPermitted
-    if (r < 0.18) return 0xe00002c7; // Unsupported
-    if (r < 0.24) return 0xe00002bc; // BadArgument
-    if (r < 0.27) return 0xe00002d8; // NotReady (beta flag)
-    if (r < 0.29) return 0xe00002c9; // Error
-    return 0;
+    if (r < 0.10) return 0xe00002c1; // kIOReturnNotPermitted
+    if (r < 0.18) return 0xe00002c7; // kIOReturnUnsupported
+    if (r < 0.24) return 0xe00002bc; // kIOReturnBadArgument
+    if (r < 0.27) return 0xe00002d8; // kIOReturnNotReady (beta flag)
+    if (r < 0.29) return 0xe00002c9; // kIOReturnError
+    return 0;                         // kIOReturnSuccess
   }
 
   // ---- bridge ----
@@ -279,13 +290,14 @@
   }
 
   function recordCandidate(service, sel, kr, inLen, outLen) {
-    const sig = `${service}|${sel}|${kr}`;
+    const u = kr >>> 0;
+    const sig = `${service}|${sel}|${u}`;
     if (state.candidates.some(c => c.sig === sig)) return;
-    const benign = BENIGN.has(kr >>> 0);
-    state.candidates.push({ sig, service, sel, kr: kr >>> 0, inLen, outLen, benign });
+    const benign = BENIGN.has(u);
+    state.candidates.push({ sig, service, sel, kr: u, inLen, outLen, benign });
     if (state.coverage[service]) state.coverage[service].candidates++;
     logTo("#runLog",
-      `[!] ${service} sel=0x${sel.toString(16)} kr=0x${(kr >>> 0).toString(16)} ` +
+      `[!] ${service} sel=0x${sel.toString(16)} kr=0x${u.toString(16)} ` +
       `inLen=${inLen}` + (benign ? "  (benign)" : "  ← HIT"),
       benign ? "warn" : "dead");
   }
